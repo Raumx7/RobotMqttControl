@@ -9,7 +9,10 @@
 
 #include "RobotController.h"
 #include "AHT10_Light.h"
+#include "PassiveBuzzer.h"
+#include "LedRGB.h"
 #include "format.h"
+#include "env_limits.h"
 
 // --- WiFi ---
 constexpr auto SSID = "TecLab";
@@ -27,6 +30,14 @@ constexpr auto PUB_TOPIC_STAT = "robot/status";
 // --- SGP30 Calibration (12h) ---
 constexpr uint16_t SGP30_BASELINE_ECO2 = 0x8730;
 constexpr uint16_t SGP30_BASELINE_TVOC = 0x8BA3;
+
+// --- LED RGB ---
+constexpr uint8_t R_PIN = 32;
+constexpr uint8_t G_PIN = 33;
+constexpr uint8_t B_PIN = 23;
+
+// --- Buzzer Pin ---
+constexpr uint8_t BUZZER_PIN = 4;
 
 // --- Clients ---
 WiFiClient espClient;
@@ -60,6 +71,15 @@ SimpleOLED oled;
 // --- Environmental Sensors ---
 AHT10_Light aht10;
 SGP30 SGP(&Wire1);
+
+// --- Alarm Indicators ---
+LedRGB led(R_PIN, G_PIN, B_PIN, LedType::CommonAnode);
+PassiveBuzzer buzzer(BUZZER_PIN, 2200);
+
+// --- Buzzer beep durations ---
+constexpr uint32_t BUZZER_BEEP_DURATION = 180;
+constexpr uint32_t BUZZER_BEEP_INTERVAL = 360;
+uint32_t next_beep_ms = 0;
 
 // --- Sensor Data ---
 SensorData sensor_data{};
@@ -172,40 +192,9 @@ void display_wifi_info() {
     oled.display();
 }
 
-void read_environmental_sensors() {
-    static unsigned long last_sensor_read = 0;
-    static unsigned long sgp_request_time = 0;
-    static bool sgp_waiting = false;
-    const unsigned long now = millis();
-
-    // Trigger sensor readings every 1000 ms (non-blocking)
-    if (now - last_sensor_read >= 1000) {
-        aht10.read_data(sensor_data.temperature, sensor_data.humidity);
-
-        if (!sgp_waiting) {
-            SGP.request();
-            sgp_request_time = now;
-            sgp_waiting = true;
-        }
-
-        last_sensor_read = now;
-    }
-
-    // Complete SGP30 reading after 25 ms measurement window
-    if (sgp_waiting && (now - sgp_request_time >= 25)) {
-        if (SGP.read()) {
-            sensor_data.tvoc = SGP.getTVOC();
-            sensor_data.eco2 = SGP.getCO2();
-        }
-        sgp_waiting = false;
-    }
-}
-
-void read_and_display_sensor_data() {
+void display_sensor_data() {
     static unsigned long last_oled_draw = 0;
     const unsigned long now = millis();
-
-    read_environmental_sensors();
 
     // Refresh OLED screen every 250 ms
     if (now - last_oled_draw >= 250) {
@@ -230,15 +219,107 @@ void read_and_display_sensor_data() {
         oled.println(buffer);
 
         snprintf(buffer, sizeof(buffer), "ECO2: %u ppm", sensor_data.eco2);
+        oled.println(buffer);
+
+        snprintf(buffer, sizeof(buffer), "Status: %s", fmt::to_str(sensor_data.env_state));
         oled.print(buffer);
 
         oled.display();
     }
 }
 
+void update_environment_state() {
+    EnvState new_state = EnvState::Good;
+
+    if (env_limits::temp_is_critical(sensor_data.temperature) ||
+        env_limits::hum_is_critical(sensor_data.humidity) ||
+        env_limits::tvoc_is_critical(sensor_data.tvoc) ||
+        env_limits::eco2_is_critical(sensor_data.eco2))
+    {
+        new_state = EnvState::Critical;
+    }
+    else if (env_limits::temp_is_fair(sensor_data.temperature) ||
+             env_limits::hum_is_fair(sensor_data.humidity) ||
+             env_limits::tvoc_is_fair(sensor_data.tvoc) ||
+             env_limits::eco2_is_fair(sensor_data.eco2))
+    {
+        new_state = EnvState::Fair;
+    }
+
+    // Solo actuar cuando hay una transición real de estado
+    if (new_state == sensor_data.env_state) {
+        return;
+    }
+
+    sensor_data.env_state = new_state;
+
+    switch (new_state) {
+        case EnvState::Critical:
+            led.set_color(Color::Red);
+            next_beep_ms = millis(); // Solo se reinicia al ENTRAR a Critical
+            break;
+
+        case EnvState::Fair:
+            led.set_color(Color::Yellow);
+            buzzer.off();
+            break;
+
+        case EnvState::Good:
+            led.set_color(Color::Green);
+            buzzer.off();
+            break;
+    }
+}
+
+void update_alarm() {
+    if (sensor_data.env_state != EnvState::Critical) {
+        return;
+    }
+
+    const uint32_t now = millis();
+
+    if (static_cast<int32_t>(now - next_beep_ms) >= 0) {
+        buzzer.pulse(BUZZER_BEEP_DURATION);
+        next_beep_ms = now + BUZZER_BEEP_INTERVAL;
+    }
+}
+
+void read_environmental_sensors() {
+    static unsigned long last_sensor_read = 0;
+    static unsigned long sgp_request_time = 0;
+    static bool sgp_waiting = false;
+    const unsigned long now = millis();
+
+    // Trigger sensor readings every 1000 ms (non-blocking)
+    if (now - last_sensor_read >= 1000) {
+        aht10.read_data(sensor_data.temperature, sensor_data.humidity);
+        update_environment_state();
+
+        if (!sgp_waiting) {
+            SGP.request();
+            sgp_request_time = now;
+            sgp_waiting = true;
+        }
+
+        last_sensor_read = now;
+    }
+
+    // Complete SGP30 reading after 25 ms measurement window
+    if (sgp_waiting && (now - sgp_request_time >= 25)) {
+        if (SGP.read()) {
+            sensor_data.tvoc = SGP.getTVOC();
+            sensor_data.eco2 = SGP.getCO2();
+            update_environment_state();
+        }
+        sgp_waiting = false;
+    }
+}
+
 void update_data() {
     static unsigned long last_mode_switch = 0;
     static bool showing_sensor = false;
+
+    read_environmental_sensors();
 
     const unsigned long now = millis();
 
@@ -248,12 +329,12 @@ void update_data() {
             showing_sensor = true;
         }
     } else {
-        read_and_display_sensor_data();  // Shows and updates sensor data on the OLED (5s)
+        display_sensor_data();  // Show sensor data on the OLED (5s)
 
         if (now - last_mode_switch >= 5000) {
             last_mode_switch = now;
             showing_sensor = false;
-            display_wifi_info(); // Draws the Wi-Fi screen only once (2s)
+            display_wifi_info(); // Draw the Wi-Fi screen only once (2s)
         }
     }
 }
@@ -310,10 +391,10 @@ void reconnect() {
             delay(5000);
         }
     }
+    led.set_color(Color::Green);
 }
 
 void setup() {
-
     // I2C buses
     TwoWire& I2C_0 = Wire;
     TwoWire& I2C_1 = Wire1;
@@ -324,7 +405,7 @@ void setup() {
     oled.begin();
     aht10.begin();
 
-    // Initialize SGP30 on I2C_1 (pins 18 and 19) and apply calibration
+    // Initialize SGP30 and apply calibration
     SGP.begin();
     SGP.request();
     delay(25);
@@ -350,10 +431,14 @@ void setup() {
 
     distance_scanner.set_collision_limit(10.0f);
 
-    // Begin motor groups, right-motors direction must be toggled
+    // Initialize motor groups, right-motors direction must be toggled
     motors_l.begin();
     motors_r.begin();
     motors_r.reversed();
+
+    // Initialize alarm indicators
+    led.begin();
+    buzzer.begin();
 
     // Default robot drivetrain brake-mode
     robot.set_brake_mode(BrakeMode::Coast);
@@ -368,9 +453,14 @@ void setup() {
 }
 
 void loop() {
-
     // update oled info and sensor data
     update_data();
+
+    // play alarm depending on sensor data
+    update_alarm();
+
+    // update buzzer pulse timer
+    buzzer.update();
 
     // send robot status
     send_json_status();

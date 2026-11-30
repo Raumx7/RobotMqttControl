@@ -72,6 +72,12 @@ namespace fmt {
             "invalid_argument",
             "command_unknown"
         };
+
+        inline constexpr const char* EnvStateStr[] {
+            "good",
+            "fair",
+            "critical"
+        };
     }
 
     constexpr const char* to_str(BrakeMode brake_mode) {
@@ -84,6 +90,10 @@ namespace fmt {
 
     constexpr const char* to_str(CommandError command_error) {
         return detail::CmdErrStr[static_cast<uint8_t>(command_error)];
+    }
+
+    constexpr const char* to_str(EnvState environment_state) {
+        return detail::EnvStateStr[static_cast<uint8_t>(environment_state)];
     }
 
     constexpr const char* to_str(AutoState auto_state) {

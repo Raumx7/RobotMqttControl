@@ -2,24 +2,6 @@
 
 #include <cstdint>
 
-// Available robot commands
-enum class CommandType : uint8_t {
-    Arcade,
-    Move,
-    Square,
-    SetBrake,
-    Stop,
-    RectangleScan
-};
-
-// Command errors depending on message received or robot state
-enum class CommandError : uint8_t {
-    AutonomousRunning,
-    CollisionDetected,
-    InvalidArgument,
-    Unknown
-};
-
 // Autonomous machine state
 enum class AutoState : uint8_t {
     Idle,
@@ -34,6 +16,31 @@ enum class BrakeMode : uint8_t {
     Brake
 };
 
+// Available robot commands
+enum class CommandType : uint8_t {
+    Arcade,
+    Move,
+    Square,
+    SetBrake,
+    Stop,
+    RectangleScan
+};
+
+// Command errors
+enum class CommandError : uint8_t {
+    AutonomousRunning,
+    CollisionDetected,
+    InvalidArgument,
+    Unknown
+};
+
+// Environment sensor data state
+enum class EnvState : uint8_t {
+    Good,
+    Fair,
+    Critical
+};
+
 // Used to track robot parameters/status and validate commands
 struct RobotParams {
     int l_power = 0;
@@ -46,8 +53,9 @@ struct RobotParams {
 
 // Used to handle sensor data
 struct SensorData {
-    uint16_t tvoc     = 0;
-    uint16_t eco2     = 0;
-    float temperature = 0.0f;
-    float humidity    = 0.0f;
+    uint16_t tvoc      = 0;
+    uint16_t eco2      = 0;
+    float temperature  = 0.0f;
+    float humidity     = 0.0f;
+    EnvState env_state = EnvState::Good;
 };
