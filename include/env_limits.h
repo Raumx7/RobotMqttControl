@@ -20,7 +20,7 @@ namespace env_limits {
         inline constexpr float temp_fair_high    = 28.0f;
 
         // Humidity
-        inline constexpr float hum_critical_low = 40.0f;
+        inline constexpr float hum_critical_low = 30.0f;
         inline constexpr float hum_fair_low     = 55.0f;
         inline constexpr float hum_good_max     = 65.0f;
         inline constexpr float hum_fair_high    = 80.0f;
