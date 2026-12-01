@@ -15,21 +15,17 @@
 #include "env_limits.h"
 
 // --- WiFi ---
-constexpr auto SSID = "TecLab";
-constexpr auto PASS = "Teclab2026";
+constexpr auto SSID = "INFINITUMBDA2_5";
+constexpr auto PASS = "h9vc53HSWS";
 constexpr unsigned long CONNECTION_TIME_OUT = 10'000;
 
 // --- MQTT ---
-constexpr auto BROKER = "10.179.93.14";
+constexpr auto BROKER = "10.120.2.51";
 constexpr uint16_t PORT = 1883;
 constexpr auto SUB_TOPIC = "robot/command";
 constexpr auto PUB_TOPIC_RESP = "robot/response";
 constexpr auto PUB_TOPIC_SENS = "robot/telemetry";
 constexpr auto PUB_TOPIC_STAT = "robot/status";
-
-// --- SGP30 Calibration (12h) ---
-constexpr uint16_t SGP30_BASELINE_ECO2 = 0x8730;
-constexpr uint16_t SGP30_BASELINE_TVOC = 0x8BA3;
 
 // --- LED RGB ---
 constexpr uint8_t R_PIN = 32;
@@ -68,7 +64,7 @@ RobotController robot(motors_l, motors_r, distance_scanner);
 // --- OLED ---
 SimpleOLED oled;
 
-// --- Environmental Sensors ---
+// --- Environmental Sensors (SGP30 en Wire1 / pines 18 y 19) ---
 AHT10_Light aht10;
 SGP30 SGP(&Wire1);
 
@@ -81,27 +77,111 @@ constexpr uint32_t BUZZER_BEEP_DURATION = 180;
 constexpr uint32_t BUZZER_BEEP_INTERVAL = 360;
 uint32_t next_beep_ms = 0;
 
-// --- Sensor Data ---
+// --- Sensor Data & Thread Synchronization ---
 SensorData sensor_data{};
+portMUX_TYPE sgp_mux = portMUX_INITIALIZER_UNLOCKED;
+
+volatile uint16_t shared_tvoc = 0;
+volatile uint16_t shared_eco2 = 400;
+volatile uint32_t sgp_sample_interval_ms = 0;
+volatile uint32_t sgp_ok_count = 0;
+volatile uint32_t sgp_err_count = 0;
+volatile bool sgp_sensor_online = false;
+
+unsigned long sgp_boot_ms = 0;
+bool sgp_ready = false;
+constexpr unsigned long SGP30_WARMUP_MS = 15000;
+
+// ------------------------------------------------------------------
+// Tarea FreeRTOS dedicada exclusivamente al SGP30 a 1 Hz exacto
+// ------------------------------------------------------------------
+void sgp30_task(void* /*pvParameters*/) {
+    // Limpieza inicial de bus I2C (9 pulsos SCL + STOP) en pines 18 y 19
+    pinMode(18, OUTPUT);
+    pinMode(19, OUTPUT);
+    digitalWrite(18, HIGH);
+    for (int i = 0; i < 9; i++) {
+        digitalWrite(19, HIGH);
+        delayMicroseconds(20);
+        digitalWrite(19, LOW);
+        delayMicroseconds(20);
+    }
+    digitalWrite(18, LOW);
+    delayMicroseconds(20);
+    digitalWrite(19, HIGH);
+    delayMicroseconds(20);
+    digitalWrite(18, HIGH);
+    delayMicroseconds(20);
+
+    pinMode(18, INPUT_PULLUP);
+    pinMode(19, INPUT_PULLUP);
+
+    vTaskDelay(pdMS_TO_TICKS(1000));
+
+    Wire1.begin(18, 19);
+    Wire1.setClock(50000); // 50 kHz para alta inmunidad al ruido
+
+    // Reintentar detección hasta conectar
+    while (!SGP.begin()) {
+        sgp_sensor_online = false;
+        vTaskDelay(pdMS_TO_TICKS(500));
+    }
+
+    sgp_sensor_online = true;
+    sgp_boot_ms = millis();
+
+    // Primera lectura de arranque
+    SGP.request();
+    vTaskDelay(pdMS_TO_TICKS(25));
+    SGP.read();
+
+    TickType_t xLastWakeTime = xTaskGetTickCount();
+    const TickType_t xPeriod = pdMS_TO_TICKS(1000); // 1000 ms exactos (1 Hz)
+    uint32_t last_measure_ms = millis();
+
+    for (;;) {
+        // Espera determinista hasta cumplir exactamente 1000 ms desde el ciclo anterior
+        vTaskDelayUntil(&xLastWakeTime, xPeriod);
+
+        const uint32_t cycle_start = millis();
+        Wire1.setClock(50000);
+        SGP.request();
+
+        // Ventana de medición interna del SGP30 (25 ms)
+        vTaskDelay(pdMS_TO_TICKS(25));
+
+        if (SGP.read()) {
+            const uint16_t tvoc = SGP.getTVOC();
+            const uint16_t eco2 = SGP.getCO2();
+            const uint32_t dt = cycle_start - last_measure_ms;
+            last_measure_ms = cycle_start;
+
+            portENTER_CRITICAL(&sgp_mux);
+            shared_tvoc = tvoc;
+            shared_eco2 = eco2;
+            sgp_sample_interval_ms = dt;
+            sgp_ok_count++;
+            portEXIT_CRITICAL(&sgp_mux);
+        } else {
+            portENTER_CRITICAL(&sgp_mux);
+            sgp_err_count++;
+            portEXIT_CRITICAL(&sgp_mux);
+        }
+    }
+}
 
 void send_json_status() {
     static RobotParams last_params{};
     static unsigned long last_send = 0;
 
     const RobotParams current = robot.get_params();
-
     const bool changed = !robot.has_same_params(last_params);
 
-    if (!changed) {
-        return;
-    }
-
-    if (millis() - last_send < 500) {
+    if (!changed || (millis() - last_send < 500)) {
         return;
     }
 
     char buffer[128];
-
     snprintf(buffer, sizeof(buffer),
         R"({"left":%d,"right":%d,"front":%.1f,"back":%.1f,"mode":"%s","brake_mode":"%s"})",
         current.l_power,
@@ -113,7 +193,6 @@ void send_json_status() {
     );
 
     client.publish(PUB_TOPIC_STAT, buffer);
-
     last_params = current;
     last_send = millis();
 }
@@ -126,13 +205,11 @@ void send_json_telemetry() {
     }
 
     char buffer[128];
-
     snprintf(buffer, sizeof(buffer),
         R"({"sensor_id":"aht10-01","temp":%.1f,"temp_unit":"C","hum":%.1f,"hum_unit":"%%"})",
         sensor_data.temperature,
         sensor_data.humidity
     );
-    
     client.publish(PUB_TOPIC_SENS, buffer);
 
     snprintf(buffer, sizeof(buffer),
@@ -140,7 +217,6 @@ void send_json_telemetry() {
         sensor_data.tvoc,
         sensor_data.eco2
     );
-
     client.publish(PUB_TOPIC_SENS, buffer);
     last_send = millis();
 }
@@ -152,14 +228,12 @@ void send_json_response(const ControllerResponse& response) {
         snprintf(buffer, sizeof(buffer),
             R"({"success":true,"command":"%s"})",
             fmt::to_str(response.value())
-            );
-    }
-
-    else {
+        );
+    } else {
         snprintf(buffer, sizeof(buffer),
             R"({"success":false,"error":"%s"})",
             fmt::to_str(response.error())
-            );
+        );
     }
 
     client.publish(PUB_TOPIC_RESP, buffer);
@@ -167,9 +241,7 @@ void send_json_response(const ControllerResponse& response) {
 
 void callback(char* /*topic*/, byte* payload, unsigned int length) {
     std::string_view cmd(reinterpret_cast<const char*>(payload), length);
-
-    ControllerResponse response = robot.execute_command(cmd);   // returns command type or an error
-
+    ControllerResponse response = robot.execute_command(cmd);
     send_json_response(response);
 }
 
@@ -181,7 +253,6 @@ void display_wifi_info() {
     oled.println(text::wifi);
 
     char buffer[32];
-
     oled.setCursor(COL[0], ROW[4]);
     snprintf(buffer, sizeof(buffer), "WIFI: %s", fmt::to_str(WiFi.status()));
     oled.println(buffer);
@@ -196,35 +267,70 @@ void display_sensor_data() {
     static unsigned long last_oled_draw = 0;
     const unsigned long now = millis();
 
-    // Refresh OLED screen every 250 ms
     if (now - last_oled_draw >= 250) {
         last_oled_draw = now;
+
+        uint32_t dt_copy, ok_copy, err_copy;
+        portENTER_CRITICAL(&sgp_mux);
+        dt_copy = sgp_sample_interval_ms;
+        ok_copy = sgp_ok_count;
+        err_copy = sgp_err_count;
+        portEXIT_CRITICAL(&sgp_mux);
 
         oled.clear();
         oled.setCursor(COL[0], ROW[0]);
 
-        oled.println(text::line);
-        oled.println(text::data);
-
         char buffer[32];
-
-        oled.setCursor(COL[0], ROW[3]);
-        snprintf(buffer, sizeof(buffer), "Temperature: %.1f C", sensor_data.temperature);
+        snprintf(buffer, sizeof(buffer), "dt:%lums OK:%lu E:%lu", dt_copy, ok_copy, err_copy);
         oled.println(buffer);
 
-        snprintf(buffer, sizeof(buffer), "Humidity: %.1f %%", sensor_data.humidity);
+        snprintf(buffer, sizeof(buffer), "T:%.1fC  H:%.1f%%",
+                 sensor_data.temperature, sensor_data.humidity);
         oled.println(buffer);
 
-        snprintf(buffer, sizeof(buffer), "TVOC: %u ppb", sensor_data.tvoc);
-        oled.println(buffer);
+        if (!sgp_sensor_online) {
+            oled.println("SGP30: Buscando...");
+            oled.println("Revisa pines 18/19");
+        } else {
+            const unsigned long elapsed = now - sgp_boot_ms;
+            if (!sgp_ready && elapsed < SGP30_WARMUP_MS) {
+                const unsigned long remaining = (SGP30_WARMUP_MS - elapsed + 999) / 1000;
+                snprintf(buffer, sizeof(buffer), "SGP30: Cargando (%lus)", remaining);
+                oled.println(buffer);
+                oled.println("Calentando sensor...");
+            } else {
+                sgp_ready = true;
+                snprintf(buffer, sizeof(buffer), "TVOC: %u ppb", sensor_data.tvoc);
+                oled.println(buffer);
 
-        snprintf(buffer, sizeof(buffer), "ECO2: %u ppm", sensor_data.eco2);
-        oled.println(buffer);
+                snprintf(buffer, sizeof(buffer), "ECO2: %u ppm", sensor_data.eco2);
+                oled.println(buffer);
+            }
+        }
 
         snprintf(buffer, sizeof(buffer), "Status: %s", fmt::to_str(sensor_data.env_state));
         oled.print(buffer);
 
         oled.display();
+    }
+}
+
+void apply_led_and_alarm_for_state(EnvState state) {
+    switch (state) {
+        case EnvState::Critical:
+            led.set_color(Color::Red);
+            next_beep_ms = millis();
+            break;
+
+        case EnvState::Fair:
+            led.set_color(Color::Yellow);
+            buzzer.off();
+            break;
+
+        case EnvState::Good:
+            led.set_color(Color::Green);
+            buzzer.off();
+            break;
     }
 }
 
@@ -246,29 +352,12 @@ void update_environment_state() {
         new_state = EnvState::Fair;
     }
 
-    // Solo actuar cuando hay una transición real de estado
     if (new_state == sensor_data.env_state) {
         return;
     }
 
     sensor_data.env_state = new_state;
-
-    switch (new_state) {
-        case EnvState::Critical:
-            led.set_color(Color::Red);
-            next_beep_ms = millis(); // Solo se reinicia al ENTRAR a Critical
-            break;
-
-        case EnvState::Fair:
-            led.set_color(Color::Yellow);
-            buzzer.off();
-            break;
-
-        case EnvState::Good:
-            led.set_color(Color::Green);
-            buzzer.off();
-            break;
-    }
+    apply_led_and_alarm_for_state(new_state);
 }
 
 void update_alarm() {
@@ -277,7 +366,6 @@ void update_alarm() {
     }
 
     const uint32_t now = millis();
-
     if (static_cast<int32_t>(now - next_beep_ms) >= 0) {
         buzzer.pulse(BUZZER_BEEP_DURATION);
         next_beep_ms = now + BUZZER_BEEP_INTERVAL;
@@ -285,34 +373,22 @@ void update_alarm() {
 }
 
 void read_environmental_sensors() {
-    static unsigned long last_sensor_read = 0;
-    static unsigned long sgp_request_time = 0;
-    static bool sgp_waiting = false;
+    static unsigned long last_aht_read = 0;
     const unsigned long now = millis();
 
-    // Trigger sensor readings every 1000 ms (non-blocking)
-    if (now - last_sensor_read >= 1000) {
+    // Leer AHT10 en I2C_0 cada 1000 ms
+    if (now - last_aht_read >= 1000) {
+        last_aht_read = now;
         aht10.read_data(sensor_data.temperature, sensor_data.humidity);
-        update_environment_state();
-
-        if (!sgp_waiting) {
-            SGP.request();
-            sgp_request_time = now;
-            sgp_waiting = true;
-        }
-
-        last_sensor_read = now;
     }
 
-    // Complete SGP30 reading after 25 ms measurement window
-    if (sgp_waiting && (now - sgp_request_time >= 25)) {
-        if (SGP.read()) {
-            sensor_data.tvoc = SGP.getTVOC();
-            sensor_data.eco2 = SGP.getCO2();
-            update_environment_state();
-        }
-        sgp_waiting = false;
-    }
+    // Copiar valores más recientes del thread del SGP30 de forma segura
+    portENTER_CRITICAL(&sgp_mux);
+    sensor_data.tvoc = shared_tvoc;
+    sensor_data.eco2 = shared_eco2;
+    portEXIT_CRITICAL(&sgp_mux);
+
+    update_environment_state();
 }
 
 void update_data() {
@@ -329,12 +405,12 @@ void update_data() {
             showing_sensor = true;
         }
     } else {
-        display_sensor_data();  // Show sensor data on the OLED (5s)
+        display_sensor_data();
 
         if (now - last_mode_switch >= 5000) {
             last_mode_switch = now;
             showing_sensor = false;
-            display_wifi_info(); // Draw the Wi-Fi screen only once (2s)
+            display_wifi_info();
         }
     }
 }
@@ -391,90 +467,72 @@ void reconnect() {
             delay(5000);
         }
     }
-    led.set_color(Color::Green);
+
+    apply_led_and_alarm_for_state(sensor_data.env_state);
 }
 
 void setup() {
-    // I2C buses
-    TwoWire& I2C_0 = Wire;
-    TwoWire& I2C_1 = Wire1;
+    delay(500);
 
-    I2C_0.begin(21, 22);    // AHT10, OLED and VL530X (front)
-    I2C_1.begin(18, 19);    // VL530X (back) and SGP30
+    // Lanzar el thread dedicado del SGP30 en el Núcleo 0 a 1 Hz exacto
+    xTaskCreatePinnedToCore(
+        sgp30_task,      // Función de la tarea
+        "SGP30_1Hz",     // Nombre
+        4096,            // Stack en bytes
+        nullptr,         // Parámetros
+        2,               // Prioridad (mayor que loopTask que es 1)
+        nullptr,         // Handle
+        0                // Núcleo 0 (loop() corre en Núcleo 1)
+    );
+
+    // Bus I2C_0 para OLED, AHT10 y VL53L0X delantero
+    TwoWire& I2C_0 = Wire;
+    I2C_0.begin(21, 22);
 
     oled.begin();
     aht10.begin();
 
-    // Initialize SGP30 and apply calibration
-    SGP.begin();
-    SGP.request();
-    delay(25);
-    SGP.read();
-    SGP.setBaseline(SGP30_BASELINE_ECO2, SGP30_BASELINE_TVOC);
-
+    // Solo sensor delantero activo
     sensor_ft.setBus(&I2C_0);
-    sensor_bk.setBus(&I2C_1);
-
-    // Initialize both VL53L0X and set reading period
     sensor_ft.init();
-    sensor_bk.init();
-
     sensor_ft.setTimeout(10);
-    sensor_bk.setTimeout(10);
-
     sensor_ft.startContinuous();
-    sensor_bk.startContinuous();
 
-    // Set distance offsets and collision limit
     distance_scanner.set_offset_ft(8.0f);
     distance_scanner.set_offset_bk(5.5f);
-
     distance_scanner.set_collision_limit(10.0f);
 
-    // Initialize motor groups, right-motors direction must be toggled
+    // Motores
     motors_l.begin();
     motors_r.begin();
     motors_r.reversed();
 
-    // Initialize alarm indicators
+    // Indicadores de alarma
     led.begin();
     buzzer.begin();
+    led.set_color(Color::Green);
 
-    // Default robot drivetrain brake-mode
     robot.set_brake_mode(BrakeMode::Coast);
 
-    // WIFI connection
+    // WiFi y MQTT
     setup_wifi();
     espClient.setTimeout(100);
 
-    // MQTT client setup
     client.setServer(BROKER, PORT);
     client.setCallback(callback);
 }
 
 void loop() {
-    // update oled info and sensor data
     update_data();
-
-    // play alarm depending on sensor data
     update_alarm();
-
-    // update buzzer pulse timer
     buzzer.update();
-
-    // send robot status
     send_json_status();
-
-    // send sensor data
     send_json_telemetry();
 
     if (!client.connected()) {
         reconnect();
     }
 
-    // check broker connection
     client.loop();
-
-    // check for collision and update autonomous
     robot.loop();
 }
