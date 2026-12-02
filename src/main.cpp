@@ -228,6 +228,25 @@ void display_sensor_data() {
     }
 }
 
+void apply_led_and_alarm_for_state(EnvState state) {
+    switch (state) {
+        case EnvState::Critical:
+            led.set_color(Color::Red);
+            next_beep_ms = millis();
+            break;
+
+        case EnvState::Fair:
+            led.set_color(Color::Yellow);
+            buzzer.off();
+            break;
+
+        case EnvState::Good:
+            led.set_color(Color::Green);
+            buzzer.off();
+            break;
+    }
+}
+
 void update_environment_state() {
     EnvState new_state = EnvState::Good;
 
@@ -246,29 +265,12 @@ void update_environment_state() {
         new_state = EnvState::Fair;
     }
 
-    // Solo actuar cuando hay una transición real de estado
     if (new_state == sensor_data.env_state) {
         return;
     }
 
     sensor_data.env_state = new_state;
-
-    switch (new_state) {
-        case EnvState::Critical:
-            led.set_color(Color::Red);
-            next_beep_ms = millis(); // Solo se reinicia al ENTRAR a Critical
-            break;
-
-        case EnvState::Fair:
-            led.set_color(Color::Yellow);
-            buzzer.off();
-            break;
-
-        case EnvState::Good:
-            led.set_color(Color::Green);
-            buzzer.off();
-            break;
-    }
+    apply_led_and_alarm_for_state(new_state);
 }
 
 void update_alarm() {
@@ -285,27 +287,30 @@ void update_alarm() {
 }
 
 void read_environmental_sensors() {
-    static unsigned long last_sensor_read = 0;
+    static unsigned long last_sensor_read = millis();
     static unsigned long sgp_request_time = 0;
     static bool sgp_waiting = false;
     const unsigned long now = millis();
 
-    // Trigger sensor readings every 1000 ms (non-blocking)
+    // Ciclo estricto de 1000 ms (1 Hz) evitando deriva acumulada
     if (now - last_sensor_read >= 1000) {
+        // Avanza exactamente 1000 ms (o resincroniza si hubo un bloqueo largo como MQTT reconnect)
+        if (now - last_sensor_read >= 2000) {
+            last_sensor_read = now;
+        } else {
+            last_sensor_read += 1000;
+        }
+
         aht10.read_data(sensor_data.temperature, sensor_data.humidity);
         update_environment_state();
 
-        if (!sgp_waiting) {
-            SGP.request();
-            sgp_request_time = now;
-            sgp_waiting = true;
-        }
-
-        last_sensor_read = now;
+        SGP.request();
+        sgp_request_time = millis();
+        sgp_waiting = true;
     }
 
-    // Complete SGP30 reading after 25 ms measurement window
-    if (sgp_waiting && (now - sgp_request_time >= 25)) {
+    // Completar lectura del SGP30 tras la ventana interna de 25 ms
+    if (sgp_waiting && (millis() - sgp_request_time >= 25)) {
         if (SGP.read()) {
             sensor_data.tvoc = SGP.getTVOC();
             sensor_data.eco2 = SGP.getCO2();
