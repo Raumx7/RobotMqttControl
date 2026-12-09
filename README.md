@@ -33,9 +33,13 @@
 * robot/status
 * robot/telemetry
 
-## Robot Sensor Demo
+## Sensor Demo
 ![Robot Sensor Demo Gif](images/MineKartSensorDemo.gif)
-## Robot GUI Demo
-![Robot GUI Demo Gif](images/MineKartGuiDemo.gif)
+## Camera Demo
+![Robot Cam Demo Gif](images/MineKartCamDemo.gif)
+## Control Demo
+![Robot Ctrl Demo Gif](images/MinekartCtrlDemo.gif)
+## GUI Demo
+![Robot GUI Demo Gif](images/MinekartGuiDemo.gif)
 
 **Note:** [see robot GUI control user app for further details](https://github.com/Raumx7/RobotMqttControlApp)
