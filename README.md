@@ -35,7 +35,9 @@
 
 ## Robot Sensor Demo
 ![Robot Sensor Demo Gif](images/MineKartSensorDemo.gif)
+## Robot Control Demo
+![Robot Ctrl Demo Gif](images/MinekartCtrlDemo.gif)
 ## Robot GUI Demo
-![Robot GUI Demo Gif](images/MineKartGuiDemo.gif)
+![Robot GUI Demo Gif](images/MinekartGuiDemo.gif)
 
 **Note:** [see robot GUI control user app for further details](https://github.com/Raumx7/RobotMqttControlApp)
