@@ -1,7 +1,7 @@
-# Robot Mqtt Control
-Robot C++/Arduino-Framework codes to handle mqtt comunication and events control
+## Project Impact
+![Infographic Image](images/infographic.png)
 
-## Dependencies
+## Used Libraries
 
 | Library  | Version  | Usage  |
 |---|---|---|
@@ -32,3 +32,10 @@ Robot C++/Arduino-Framework codes to handle mqtt comunication and events control
 * robot/response
 * robot/status
 * robot/telemetry
+
+## Robot Sensor Demo
+![Robot Sensor Demo Gif](images/MineKartSensorDemo.gif)
+## Robot GUI Demo
+![Robot GUI Demo Gif](images/MineKartGuiDemo.gif)
+
+**Note:** [see robot GUI control user app for further details](https://github.com/Raumx7/RobotMqttControlApp)
